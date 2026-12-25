@@ -98,13 +98,53 @@ old_exp = "GOEXPERIMENT=newinliner,simd"
 new_exp = "GOEXPERIMENT=newinliner,simd,heapminimum512kib,randomizedheapbase64"
 assert old_exp in t, "GOEXPERIMENT line not found"
 t = t.replace(old_exp, new_exp)
+# AppVersion 里的 core 标识同步为 kdae SHA，别再显示旧 core-5db27a0
+old_ver = "CORE_VERSION:=core-5db27a0"
+new_ver = f"CORE_VERSION:=core-{sha[:7]}"
+assert old_ver in t, "CORE_VERSION line not found"
+t = t.replace(old_ver, new_ver)
+# run #1 根因：wing go.mod 是 go 1.26、kdae 是 go 1.27.4，换 core 后必须
+# tidy 抬升 wing 的 go 指令并重解依赖（kdae 的 outbound/quic-go fork
+# replace 只在 core 的 go.mod 里，wing 侧要靠 tidy 吸收）。但上游
+# Build/Prepare 的 `go get -u=patch ; go mod tidy ;` 是分号串联、无
+# set -e，且 PATH 里的 go 不是 staging 的 Go 1.27，tidy 失败被吞、
+# .prepared stamp 照常生成；Build/Compile 的 go generate 又在 readonly
+# 模式报 "updates to go.mod needed"，且同样被分号吞掉，最后
+# golang-build.sh 才以 no Go files 报错。修法：
+# 1) Prepare 的 tidy 失败只打 warning（host go 不可信，不作准）；
+# 2) Compile 里 generate 前用 staging Go（PATH/GOTOOLCHAIN=local 已由
+#    GO_*_CONFIG_VARS 设好）先 tidy + go list -m all 断言，wing 与
+#    dae-core 都做，全链 && 让任一步失败直接 fail-fast。
+old_prep_tidy = "\t\t\tgo get -u=patch ; \\\n\t\t\tgo mod tidy ; \\"
+new_prep_tidy = ('\t\t\tgo get -u=patch && go mod tidy || '
+                 'echo "::warning::prepare-time go mod tidy failed; '
+                 'compile-time tidy with staging Go is authoritative" ; \\')
+assert t.count(old_prep_tidy) == 2, f"prepare tidy lines: {t.count(old_prep_tidy)} != 2"
+t = t.replace(old_prep_tidy, new_prep_tidy)
+old_gen = "\t\tgo generate ./... ; \\\n\t\tcd dae-core ; \\"
+new_gen = ('\t\t(cd dae-core && GOFLAGS="-mod=mod" go mod tidy && '
+           'go list -m all > /dev/null) && \\\n'
+           '\t\tGOFLAGS="-mod=mod" go mod tidy && go list -m all > /dev/null && \\\n'
+           '\t\tgo generate ./... && \\\n'
+           '\t\tcd dae-core ; \\')
+assert old_gen in t, "compile go generate line not found"
+t = t.replace(old_gen, new_gen)
+old_bpf_gen = ("\t\tgo generate ./control/control.go ; \\\n"
+               "\t\tgo generate ./trace/trace.go ; \\")
+new_bpf_gen = ("\t\tgo generate ./control/control.go && \\\n"
+               "\t\tgo generate ./trace/trace.go ; \\")
+assert old_bpf_gen in t, "dae-core bpf generate lines not found"
+t = t.replace(old_bpf_gen, new_bpf_gen)
 mk.write_text(t)
-print(f"patched {mk}: dae-core -> {repo}@{sha}, GOEXPERIMENT synced to kdae")
+print(f"patched {mk}: dae-core -> {repo}@{sha}, GOEXPERIMENT synced to kdae, "
+      "compile-time go mod tidy + assert injected")
 PYEOF
 grep -E 'dae-core|GOEXPERIMENT' "$DAED_MK" | head -6
 # 断言注入版生效且 core 已指向 kdae，防 feed 遮蔽/补丁没打上
 grep -q "github.com/${DAE_REPO}.git" "$DAED_MK"
 grep -q "checkout ${DAE_SHA}" "$DAED_MK"
+# compile-time tidy 注入必须在（run #1: prepare tidy 失败被分号吞掉）
+grep -q 'GOFLAGS="-mod=mod" go mod tidy && go list -m all' "$DAED_MK"
 
 # --- 4. Kernel fragment: taurus config-6.18 没有 DEBUG_INFO/BTF ---
 # dae 是 CO-RE eBPF，没有 BTF 直接起不来。种子 config 的 CONFIG_KERNEL_* 与
