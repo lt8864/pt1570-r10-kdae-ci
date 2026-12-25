@@ -223,8 +223,12 @@ grep -q "checkout ${DAE_SHA}" "$DAED_MK"
 # compile-time tidy 注入必须在（run #1: prepare tidy 失败被分号吞掉）
 grep -q 'GOFLAGS="-mod=mod" go mod tidy && go list -m all' "$DAED_MK"
 # kdae replace 同步注入必须在（run #5: 依赖的 replace 被 Go 忽略，
-# wing 旧 outbound + 新 quic-go 混搭 undefined）
-grep -q 'go mod edit -replace=github.com/daeuniverse/outbound=' "$DAED_MK"
+# wing 旧 outbound + 新 quic-go 混搭 undefined；run #6: 断言误写成
+# outbound 必须是 go mod edit 后第一个 replace，实际顺序随 kdae
+# go.mod 为 quic-go/utls/outbound，grep 不匹配 set -e 杀掉 prepare。
+# 断言只查 outbound replace 存在，不假设顺序。）
+grep -q 'go mod edit -replace=' "$DAED_MK"
+grep -q -- '-replace=github.com/daeuniverse/outbound=' "$DAED_MK"
 # WebUI 钉版+断言注入必须在（run #2: pnpm 最新版与 lockfile 不一致、
 # 失败被分号吞掉，webrender/web 为空拖到 Compile 才 embed 报错）
 grep -q 'npm install -g pnpm@10.24.0' "$DAED_MK"
