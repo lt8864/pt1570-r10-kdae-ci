@@ -1,0 +1,389 @@
+name: Build PT1570-R10-4GE ImmortalWrt + kdae/daed
+
+# 独立 CI 仓库用法：把本目录内容放到一个仓库根目录后手动 Run workflow。
+# target 是 taurus/generic（不是 rtl9617c），profile youhua_pt1570_r10_4ge。
+"on":
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "rtl9617c-immortalwrt 源码仓库 (owner/repo)"
+        required: true
+        default: "lt8864/rtl9617c-immortalwrt"
+      source_ref:
+        description: "源码分支/tag/SHA"
+        required: true
+        default: "master"
+      dae_repo:
+        description: "dae(kdae) 源码仓库 (owner/repo)"
+        required: true
+        default: "olicesx/dae"
+      dae_ref:
+        description: "dae 分支/tag/SHA"
+        required: true
+        default: "kdae"
+      luci_daed_repo:
+        description: "luci-app-daed 包定义仓库 (owner/repo，自带 daed 包)"
+        required: true
+        default: "QiuSimons/luci-app-daed"
+      luci_daed_ref:
+        description: "luci-app-daed 分支/tag/SHA（默认分支 kix）"
+        required: true
+        default: "kix"
+      disable_flow_offload:
+        description: "首次开机关闭 firewall flow_offloading/hw（dae TC 透明代理与 NPU 硬件卸载冲突时必需）"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pt1570-r10-kdae-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  GIT_TERMINAL_PROMPT: "0"
+  CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}/openwrt
+  # Go 工具链由 packages feed 的 golang/host 提供（默认 1.27，
+  # kdae go.mod 要求 go 1.27.4，Prepare 里 go get 会按需拉 toolchain）。
+
+jobs:
+  build:
+    name: PT1570-R10-4GE (taurus/generic)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout CI assets
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Checkout rtl9617c-immortalwrt source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          path: openwrt
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout dae (kdae) source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.dae_repo }}
+          ref: ${{ inputs.dae_ref }}
+          path: dae-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      # QiuSimons/luci-app-daed 自带 daed + luci-app-daed 包定义（默认分支 kix）。
+      - name: Checkout luci-app-daed packages
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.luci_daed_repo }}
+          ref: ${{ inputs.luci_daed_ref }}
+          path: luci-daed-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve versions from source
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "source_sha=$(git -C openwrt rev-parse HEAD)"
+            echo "dae_sha=$(git -C dae-src rev-parse HEAD)"
+            echo "luci_daed_sha=$(git -C luci-daed-src rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          git -C openwrt log -1 --oneline
+          git -C dae-src log -1 --oneline
+          git -C luci-daed-src log -1 --oneline
+          grep -E '^go ' dae-src/go.mod
+          grep -E '^(PKG_VERSION|DAED_VERSION|WING_VERSION|CORE_VERSION)[:?]?=' luci-daed-src/daed/Makefile
+          cat openwrt/feeds.conf.default
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /swapfile /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache /usr/local/share/powershell \
+            /usr/local/share/chromium /opt/microsoft /usr/share/swift || true
+          sudo docker image prune -af || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang clang-18 lld-18 llvm-18 cmake cpio curl \
+            device-tree-compiler ecj fastjar file flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libclang-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip-full pahole patch pkgconf python3 python3-setuptools \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+          # 上游硬前提：RTL9617C PE 裸机固件按无版本号命令调用 clang/ld.lld，
+          # 必须是 clang-18 系（原 workflow 已验证），做符号链接兜底。
+          for pair in "clang-18:clang" "ld.lld-18:ld.lld" "llvm-objcopy-18:llvm-objcopy"; do
+            src="${pair%%:*}"; dst="${pair##*:}"
+            if command -v "$src" >/dev/null; then
+              sudo ln -sf "$(command -v "$src")" "/usr/local/bin/$dst"
+            fi
+          done
+          clang --version | head -1
+          ld.lld --version | head -1
+          ccache --max-size=5G
+          ccache --set-config=compression=true
+          ccache -z || true
+
+      - name: Cache OpenWrt downloads (dl)
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/dl
+          key: dl-pt1570-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default', 'luci-daed-src/daed/Makefile') }}
+          restore-keys: |
+            dl-pt1570-
+
+      - name: Cache ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/.ccache
+          key: ccache-dl-pt1570-${{ github.run_id }}
+          restore-keys: |
+            ccache-dl-pt1570-
+            ccache-pt1570-
+
+      - name: Re-apply ccache limits after restore
+        shell: bash
+        run: |
+          mkdir -p openwrt/.ccache
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache --max-size=5G
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s || true
+
+      - name: Prepare feeds, inject daed packages, defconfig and assert
+        shell: bash
+        env:
+          OPENWRT_DIR: ${{ github.workspace }}/openwrt
+          DAE_SRC: ${{ github.workspace }}/dae-src
+          DAED_PKGS_DIR: ${{ github.workspace }}/luci-daed-src
+          DAE_REPO: ${{ inputs.dae_repo }}
+          DAE_SHA: ${{ steps.resolve.outputs.dae_sha }}
+          CONFIG_SEED: ${{ github.workspace }}/ci/config/pt1570-r10.config
+          OVERLAY_DIR: ${{ github.workspace }}/ci/files
+          META_DIR: ${{ github.workspace }}/artifacts-meta
+          DISABLE_FLOW_OFFLOAD: ${{ inputs.disable_flow_offload }}
+        run: bash ci/scripts/prepare.sh
+
+      - name: Download sources
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make download -j8
+          find dl -type f -size -1024c -delete
+          make download -j8
+
+      - name: Build host tools and toolchain
+        working-directory: openwrt
+        shell: bash
+        run: make tools/compile toolchain/compile -j"$(nproc)"
+
+      # actions/cache 的 post 保存步在 job 失败时会被跳过，导致 ccache/dl
+      # 每轮都冷启动（toolchain 每轮 1h+）。改 restore/save 分离 + always 保存。
+      - name: Save ccache and dl caches (even on later failure)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: ccache-dl-pt1570-${{ github.run_id }}
+
+      # target/linux/prepare 不生成 .config，target/linux/configure 不是有效
+      # target（run #3/#4 已验证）。直接编译内核（全量构建本来也要编，不额外
+      # 耗时），编完 .config 必存在，再验证 BPF/BTF。
+      - name: Compile kernel and verify BPF/BTF config (fail fast)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C openwrt target/linux/compile -j"$(nproc)"
+          OPENWRT_DIR="$GITHUB_WORKSPACE/openwrt" bash ci/scripts/verify-kernel.sh
+
+      # daed 先编（fail fast）：Build/Prepare 会 clone dae-wing + kdae core、
+      # 下 Node 构建 WebUI，Build/Compile 用 clang 生成 eBPF 再 Go 编译。
+      # 这一步失败就单线程 verbose 重跑拿真实错误，别等 world。
+      - name: Compile daed packages first (fail fast on Go/eBPF/WebUI)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make package/daed/compile package/luci-app-daed/compile -j"$(nproc)"; then
+            echo "::error::daed compile failed; rerunning single-thread verbose"
+            make package/daed/compile -j1 V=s
+            exit 1
+          fi
+          bin="$(find build_dir -path '*/daed-*/wing/dae-wing' -type f | head -n1)"
+          if [ -z "$bin" ]; then
+            bin="$(find build_dir -name 'dae-wing' -type f | head -n1)"
+          fi
+          test -n "$bin"
+          file "$bin"
+          readelf -h "$bin" | grep -q 'AArch64'
+          ls -lh "$bin"
+          df -h /
+
+      # daed 已编完校验。教训（ZTE honk-inbound 三轮）：
+      # 删 build target 会更新时间戳触发 CONFIG_AUTOREBUILD 在 world 重编，
+      # 删 openwrt/.git 会让 getver.sh 返回 REVISION=unknown 使 base-files
+      # apk 版本非法。runner 磁盘充足：Go 工具链、daed build_dir、.git
+      # 全部保留到 Build firmware 之后，只删源码 checkout；touch .built 兜底。
+      - name: Free disk before firmware build (keep Go toolchain and .git)
+        shell: bash
+        run: |
+          df -h /
+          du -sh openwrt/build_dir openwrt/staging_dir openwrt/dl \
+            openwrt/.ccache 2>/dev/null || true
+          rm -rf dae-src luci-daed-src
+          touch openwrt/build_dir/target-*/daed-*/.built
+          test -d openwrt/.git
+          rev="$(cd openwrt && TOPDIR="$PWD" bash scripts/getver.sh)"
+          echo "REVISION=$rev"
+          test -n "$rev"
+          test "$rev" != "unknown"
+          df -h /
+
+      - name: Build firmware
+        timeout-minutes: 180
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)"
+          ccache -s || true
+          df -h /
+
+      - name: Save ccache and dl caches after firmware build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: ccache-dl-pt1570-final-${{ github.run_id }}
+
+      # 固件先上传、再验证：verify 脚本 bug 不能绑架已编出的固件
+      # （ZTE 预编译版 run #2 教训）。
+      - name: Upload firmware images
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-4ge-immortalwrt-kdae-${{ steps.resolve.outputs.source_sha }}
+          path: |
+            openwrt/bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Verify firmware contains daed/luci-app-daed and collect metadata
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
+          DAE_SHA: ${{ steps.resolve.outputs.dae_sha }}
+          LUCI_DAED_SHA: ${{ steps.resolve.outputs.luci_daed_sha }}
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ls -lh bin/targets/taurus/generic/
+          mkdir -p "$GITHUB_WORKSPACE/artifacts-meta"
+          # 单 profile 产物：sysupgrade.itb + recovery.itb（initramfs），
+          # manifest 是单个 target 级 *taurus-generic*.manifest。
+          manifest="$(ls bin/targets/taurus/generic/*.manifest | head -n1)"
+          test -n "$manifest"
+          echo "manifest: $manifest"
+          if ! grep -E '^daed - ' "$manifest" || \
+             ! grep -E '^luci-app-daed - ' "$manifest"; then
+            echo "::error::daed/luci-app-daed not in $manifest; full manifest:"
+            cat "$manifest"
+            exit 1
+          fi
+          if grep -E '^(honk|luci-app-honk) - ' "$manifest"; then
+            echo "::error::honk present in manifest; this build must not contain honk"
+            exit 1
+          fi
+          cp "$manifest" "$GITHUB_WORKSPACE/artifacts-meta/"
+          ls bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*sysupgrade.itb >/dev/null
+          ls bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*recovery.itb >/dev/null
+          for f in bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*; do
+            echo "$f $(stat -c%s "$f") bytes"
+          done
+          cp .config "$GITHUB_WORKSPACE/artifacts-meta/full.config"
+          cp bin/targets/taurus/generic/config.buildinfo \
+             "$GITHUB_WORKSPACE/artifacts-meta/" 2>/dev/null || true
+          (cd bin/targets/taurus/generic && \
+            sha256sum *-youhua_pt1570_r10_4ge-* > "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS")
+          {
+            echo "source=${{ inputs.source_repo }}@${{ inputs.source_ref }} $SOURCE_SHA"
+            echo "dae_kdae=${{ inputs.dae_repo }}@${{ inputs.dae_ref }} $DAE_SHA (daed core)"
+            echo "luci_app_daed=${{ inputs.luci_daed_repo }}@${{ inputs.luci_daed_ref }} $LUCI_DAED_SHA"
+            echo "device=youhua_pt1570_r10_4ge (RTL9617C, taurus/generic); board_name youhua,pt1570-r10-4ge"
+            echo "disable_flow_offload=${{ inputs.disable_flow_offload }}"
+          } > "$GITHUB_WORKSPACE/artifacts-meta/BUILD-INFO.txt"
+          cat "$GITHUB_WORKSPACE/artifacts-meta/BUILD-INFO.txt"
+          cat "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS"
+
+      - name: Upload build metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-kdae-meta
+          path: |
+            artifacts-meta/*
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload daed apk (optional, for reinstall)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-kdae-apk
+          path: |
+            openwrt/bin/packages/**/daed*.apk
+            openwrt/bin/packages/**/luci-app-daed*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-kdae-build-logs
+          path: |
+            openwrt/logs/**
+            artifacts-meta/*
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Summary
+        if: success()
+        shell: bash
+        run: |
+          {
+            echo "### PT1570-R10-4GE ImmortalWrt + kdae/daed"
+            echo ""
+            echo "- device: \`youhua_pt1570_r10_4ge\` (RTL9617C, taurus/generic)"
+            echo "- daed: dae-wing + olicesx/dae@kdae core, luci-app-daed; no honk"
+            echo "- first boot: daed disabled by default; enable in LuCI Services -> Daed (listen 0.0.0.0:2023)"
+          } >> "$GITHUB_STEP_SUMMARY"
