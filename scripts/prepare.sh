@@ -157,8 +157,116 @@ new_prep_tidy = ('\t\t\tgo get -u=patch && go mod tidy || '
                  'compile-time tidy with staging Go is authoritative" ; \\')
 assert t.count(old_prep_tidy) == 2, f"prepare tidy lines: {t.count(old_prep_tidy)} != 2"
 t = t.replace(old_prep_tidy, new_prep_tidy)
+# run #7 根因：replace 同步后 wing 与 kdae core 的 Go API 不兼容，
+# Compile 报 7 处 undefined（dialer.NewFromLink、ControlPlane.
+# ListenAndServe、netutils.FallbackDns、control.NewControlPlane、
+# control.SnapshotRuntimeStats、DefaultUdpEndpointPool.Count、
+# daeConfig.FunctionOrStringToFunction）。kdae 都有等价新 API
+# （NewFromLinkContext、Listen+Serve、ctor 内建 SystemDNSResolver、
+# NewControlPlaneWithContextOptions+InheritedBpf、ctl.
+# SnapshotRuntimeStats(window,max)、ParseFunctionOrString），
+# olicesx 无 dae-wing fork，只能在 Compile 前给 wing 打兼容补丁。
+# 补丁脚本写到 daed 包目录，Compile 里 tidy/generate 前 && 串联执行，
+# 每条替换带断言（已打过则跳过，幂等），上游 wing 改版会当场 fail-fast。
+compat_py = r'''
+import pathlib, sys
+wing = pathlib.Path(sys.argv[1])
+# (file, old, new); new == "" means delete old (idempotent by absence)
+edits = [
+    ("db/node_utils.go",
+     'import (\n\t"strings"',
+     'import (\n\t"context"\n\t"strings"'),
+    ("db/node_utils.go",
+     "dialer.NewFromLink(&dialer.GlobalOption{",
+     "dialer.NewFromLinkContext(context.Background(), &dialer.GlobalOption{"),
+    ("graphql/service/node/latency_mutation_utils.go",
+     "dialer.NewFromLink(option,",
+     "dialer.NewFromLinkContext(context.Background(), option,"),
+    ("dae/run.go",
+     '\t"fmt"\n\t"net/netip"',
+     '\t"context"\n\t"fmt"'),
+    ("dae/run.go",
+     '\t"github.com/daeuniverse/dae/common/netutils"\n',
+     ""),
+    ("dae/run.go",
+     "\t\t\tif listener, err = c.ListenAndServe(readyChan, conf.Global.TproxyPort); err != nil {\n"
+     "\t\t\t\tlog.Errorln(\"ListenAndServe:\", err)\n"
+     "\t\t\t}\n",
+     "\t\t\tif listener, err = c.Listen(conf.Global.TproxyPort); err == nil {\n"
+     "\t\t\t\terr = c.Serve(readyChan, listener)\n"
+     "\t\t\t}\n"
+     "\t\t\tif err != nil {\n"
+     "\t\t\t\tlog.Errorln(\"ListenAndServe:\", err)\n"
+     "\t\t\t}\n"),
+    # kdae ctor builds SystemDNSResolver from FallbackResolver itself
+    ("dae/run.go",
+     "\tnetutils.FallbackDns = netip.MustParseAddrPort(conf.Global.FallbackResolver)\n",
+     ""),
+    ("dae/run.go",
+     "func newControlPlane(log *logrus.Logger, bpf interface{},",
+     "func newControlPlane(log *logrus.Logger, bpf *control.InheritedBpf,"),
+    ("dae/run.go",
+     "\tc, err = control.NewControlPlane(\n\t\tlog,\n\t\tbpf,\n\t\tdnsCache,\n",
+     "\tc, err = control.NewControlPlaneWithContextOptions(\n"
+     "\t\tcontext.Background(),\n\t\tlog,\n\t\tdnsCache,\n"),
+    ("dae/run.go",
+     "\t\t&conf.Dns,\n\t\texternGeoDataDirs,\n\t)\n",
+     "\t\t&conf.Dns,\n\t\texternGeoDataDirs,\n"
+     "\t\tcontrol.ControlPlaneBuildOptions{\n"
+     "\t\t\tIsReload:     bpf != nil,\n"
+     "\t\t\tInheritedBpf: bpf,\n"
+     "\t\t},\n\t)\n"),
+    ("dae/runtime.go",
+     '\t"github.com/daeuniverse/dae/control"\n',
+     ""),
+    ("dae/runtime.go",
+     "\tactiveTCPConnections := 0\n"
+     "\tctl, err := ControlPlane()\n"
+     "\tif err != nil {\n"
+     "\t\tif !errors.Is(err, ErrControlPlaneNotInit) {\n"
+     "\t\t\treturn nil, err\n"
+     "\t\t}\n"
+     "\t} else {\n"
+     "\t\tactiveTCPConnections = ctl.ActiveTCPConnections()\n"
+     "\t}\n"
+     "\n"
+     "\tsnapshot := control.SnapshotRuntimeStats(activeTCPConnections, "
+     "control.DefaultUdpEndpointPool.Count(), windowSec, maxPoints)\n",
+     "\tctl, err := ControlPlane()\n"
+     "\tif err != nil && !errors.Is(err, ErrControlPlaneNotInit) {\n"
+     "\t\treturn nil, err\n"
+     "\t}\n"
+     "\n"
+     "\tsnapshot := ctl.SnapshotRuntimeStats(windowSec, maxPoints)\n"),
+    ("dae/utils.go",
+     "\tf := daeConfig.FunctionOrStringToFunction(routing.Fallback)\n"
+     "\toutbounds = append(outbounds, f.Name)\n",
+     "\tif f, err := daeConfig.ParseFunctionOrString(routing.Fallback); "
+     "err == nil && f != nil {\n"
+     "\t\toutbounds = append(outbounds, f.Name)\n"
+     "\t}\n"),
+]
+for rel, old, new in edits:
+    p = wing / rel
+    t = p.read_text()
+    if old in t:
+        assert t.count(old) == 1, f"{rel}: {t.count(old)} matches for {old[:60]!r}"
+        p.write_text(t.replace(old, new))
+        print(f"kdae-wing-compat: patched {rel}: {old.splitlines()[0][:70]}")
+    elif new and new in t:
+        print(f"kdae-wing-compat: already patched {rel}")
+    elif not new:
+        print(f"kdae-wing-compat: already removed in {rel}: {old.splitlines()[0][:70]}")
+    else:
+        raise SystemExit(f"kdae-wing-compat: pattern not found in {rel}: {old[:80]!r}")
+print("kdae-wing-compat: all wing API adaptations applied")
+'''
+compat_path = mk.parent / "kdae-wing-compat.py"
+compat_path.write_text(compat_py)
+print(f"wrote {compat_path}")
 old_gen = "\t\tgo generate ./... ; \\\n\t\tcd dae-core ; \\"
-new_gen = ('\t\t(cd dae-core && GOFLAGS="-mod=mod" go mod tidy && '
+new_gen = ('\t\tpython3 $(CURDIR)/kdae-wing-compat.py . && \\\n'
+           '\t\t(cd dae-core && GOFLAGS="-mod=mod" go mod tidy && '
            'go list -m all > /dev/null) && \\\n'
            f'\t\t{sync_replaces} && \\\n'
            '\t\tGOFLAGS="-mod=mod" go mod tidy && go list -m all > /dev/null && \\\n'
@@ -222,6 +330,10 @@ grep -q "github.com/${DAE_REPO}.git" "$DAED_MK"
 grep -q "checkout ${DAE_SHA}" "$DAED_MK"
 # compile-time tidy 注入必须在（run #1: prepare tidy 失败被分号吞掉）
 grep -q 'GOFLAGS="-mod=mod" go mod tidy && go list -m all' "$DAED_MK"
+# wing API 兼容补丁注入必须在（run #7: wing 与 kdae core API 不兼容
+# 7 处 undefined，Compile 前打补丁，脚本文件与调用行缺一不可）
+grep -q 'kdae-wing-compat.py' "$DAED_MK"
+test -f "$(dirname "$DAED_MK")/kdae-wing-compat.py"
 # kdae replace 同步注入必须在（run #5: 依赖的 replace 被 Go 忽略，
 # wing 旧 outbound + 新 quic-go 混搭 undefined；run #6: 断言误写成
 # outbound 必须是 go mod edit 后第一个 replace，实际顺序随 kdae
