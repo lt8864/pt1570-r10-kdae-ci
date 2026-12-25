@@ -135,6 +135,40 @@ new_bpf_gen = ("\t\tgo generate ./control/control.go && \\\n"
                "\t\tgo generate ./trace/trace.go ; \\")
 assert old_bpf_gen in t, "dae-core bpf generate lines not found"
 t = t.replace(old_bpf_gen, new_bpf_gen)
+# run #2 根因：WebUI 没进 webrender/web，Go embed 报
+# "pattern web: cannot embed directory web: contains no embeddable files"。
+# 上游 Prepare 的 node/pnpm/WebUI 段同样全分号吞错：任一步失败，
+# .prepared stamp 照常生成、空 web 目录拖到 Compile 才爆。且
+# `npm install -g pnpm` 装最新版 pnpm（run #2 时已是 12.x），与 daed
+# 前端 package.json 的 packageManager=pnpm@10.24.0 及 pnpm-lock.yaml
+# 不一致，CI 下 frozen-lockfile 安装极易失败被吞。修法：钉死
+# pnpm@10.24.0、HUSKY=0 跳过无 .git 的 husky prepare、pnpm
+# install/build 与 dist 断言 && 串联、cp 后断言 index.html、
+# Prepare 最后一行断言 webrender/web 有 index.html(.gz)，
+# 让 WebUI 失败在 Prepare 当场 fail-fast 而不是 Compile。
+old_npm = "\t\tnpm install -g pnpm ; \\"
+new_npm = ("\t\ttest -x $(DAED_BUILD_DIR)/.node_tmp/bin/node && "
+           "npm install -g pnpm@10.24.0 && pnpm --version ; \\")
+assert t.count(old_npm) == 1, f"npm pnpm line: {t.count(old_npm)} != 1"
+t = t.replace(old_npm, new_npm)
+old_pnpm = ("\t\t\tpnpm install ; \\\n"
+            "\t\t\tpnpm build --filter daed ; \\")
+new_pnpm = ("\t\t\tHUSKY=0 pnpm install --frozen-lockfile && \\\n"
+            "\t\t\tpnpm build --filter daed && \\\n"
+            "\t\t\ttest -f apps/web/dist/index.html ; \\")
+assert t.count(old_pnpm) == 1, f"pnpm install/build lines: {t.count(old_pnpm)} != 1"
+t = t.replace(old_pnpm, new_pnpm)
+old_cp = "\t\tcp -rf $(DAED_BUILD_DIR)/apps/web/dist/* $(PKG_BUILD_DIR)/webrender/web ; \\"
+new_cp = (old_cp[:-3] + " && \\\n"
+          "\t\ttest -f $(PKG_BUILD_DIR)/webrender/web/index.html ; \\")
+assert t.count(old_cp) == 1, f"cp dist line: {t.count(old_cp)} != 1"
+t = t.replace(old_cp, new_cp)
+old_tail = "\t\trm -rf $(DAED_BUILD_DIR)/.node_tmp ; \\\n\t)"
+new_tail = ("\t\trm -rf $(DAED_BUILD_DIR)/.node_tmp ; \\\n"
+            "\t\ttest -f $(PKG_BUILD_DIR)/webrender/web/index.html -o "
+            "-f $(PKG_BUILD_DIR)/webrender/web/index.html.gz \\\n\t)")
+assert t.count(old_tail) == 1, f"prepare tail: {t.count(old_tail)} != 1"
+t = t.replace(old_tail, new_tail)
 mk.write_text(t)
 print(f"patched {mk}: dae-core -> {repo}@{sha}, GOEXPERIMENT synced to kdae, "
       "compile-time go mod tidy + assert injected")
@@ -145,6 +179,10 @@ grep -q "github.com/${DAE_REPO}.git" "$DAED_MK"
 grep -q "checkout ${DAE_SHA}" "$DAED_MK"
 # compile-time tidy 注入必须在（run #1: prepare tidy 失败被分号吞掉）
 grep -q 'GOFLAGS="-mod=mod" go mod tidy && go list -m all' "$DAED_MK"
+# WebUI 钉版+断言注入必须在（run #2: pnpm 最新版与 lockfile 不一致、
+# 失败被分号吞掉，webrender/web 为空拖到 Compile 才 embed 报错）
+grep -q 'npm install -g pnpm@10.24.0' "$DAED_MK"
+grep -q 'test -f $(PKG_BUILD_DIR)/webrender/web/index.html' "$DAED_MK"
 
 # --- 4. Kernel fragment: taurus config-6.18 没有 DEBUG_INFO/BTF ---
 # dae 是 CO-RE eBPF，没有 BTF 直接起不来。种子 config 的 CONFIG_KERNEL_* 与
