@@ -182,6 +182,72 @@ edits = [
     ("graphql/service/node/latency_mutation_utils.go",
      "dialer.NewFromLink(option,",
      "dialer.NewFromLinkContext(context.Background(), option,"),
+    # run #8: kdae Dialer has no ProbeLatency (only the
+    # LatencyProbeResult type remains); probe like upstream wing
+    # HEAD does: TcpCheckOptionRaw.Option + HttpCheck per family.
+    ("graphql/service/node/latency_mutation_utils.go",
+     '\tdialer "github.com/daeuniverse/dae/component/outbound/dialer"\n'
+     '\t"github.com/graph-gophers/graphql-go"\n',
+     '\tdialer "github.com/daeuniverse/dae/component/outbound/dialer"\n'
+     '\t"github.com/daeuniverse/outbound/netproxy"\n'
+     '\t"github.com/graph-gophers/graphql-go"\n'),
+    ("graphql/service/node/latency_mutation_utils.go",
+     "\tresult, err := d.ProbeLatency()\n"
+     "\tif err != nil {\n"
+     "\t\tmsg := err.Error()\n"
+     "\t\tresolver.MessageV = &msg\n"
+     "\t\treturn resolver\n"
+     "\t}\n",
+     "\tresult := &dialer.LatencyProbeResult{CheckedAt: time.Now()}\n"
+     "\tif opt, optErr := d.TcpCheckOptionRaw.Option(); optErr != nil {\n"
+     "\t\tresult.Message = optErr.Error()\n"
+     "\t} else {\n"
+     "\t\tvar soMark uint32\n"
+     "\t\tvar mptcp bool\n"
+     "\t\tif network, parseErr := netproxy.ParseMagicNetwork("
+     "d.TcpCheckOptionRaw.ResolverNetwork); parseErr == nil {\n"
+     "\t\t\tsoMark = network.Mark\n"
+     "\t\t\tmptcp = network.Mptcp\n"
+     "\t\t}\n"
+     "\t\tvar lastErr error\n"
+     "\t\tfor _, family := range []struct {\n"
+     "\t\t\tidx   int\n"
+     "\t\t\tvalid bool\n"
+     "\t\t}{{dialer.IdxTcp4, opt.Ip4.IsValid()}, "
+     "{dialer.IdxTcp6, opt.Ip6.IsValid()}} {\n"
+     "\t\t\tif !family.valid {\n"
+     "\t\t\t\tcontinue\n"
+     "\t\t\t}\n"
+     "\t\t\tip := opt.Ip4\n"
+     "\t\t\tif family.idx == dialer.IdxTcp6 {\n"
+     "\t\t\t\tip = opt.Ip6\n"
+     "\t\t\t}\n"
+     "\t\t\tprobeCtx, cancel := context.WithTimeout("
+     "context.Background(), 1500*time.Millisecond)\n"
+     "\t\t\tstart := time.Now()\n"
+     "\t\t\tok, probeErr := d.HttpCheck(probeCtx, family.idx, "
+     "opt.Url, ip, opt.Method, soMark, mptcp)\n"
+     "\t\t\tlatency := time.Since(start)\n"
+     "\t\t\tcancel()\n"
+     "\t\t\tif probeErr != nil {\n"
+     "\t\t\t\tlastErr = probeErr\n"
+     "\t\t\t}\n"
+     "\t\t\tif !ok || probeErr != nil {\n"
+     "\t\t\t\tcontinue\n"
+     "\t\t\t}\n"
+     "\t\t\tif !result.Alive || latency < result.Latency {\n"
+     "\t\t\t\tresult.Alive = true\n"
+     "\t\t\t\tresult.Latency = latency\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "\t\tif !result.Alive {\n"
+     "\t\t\tif lastErr != nil {\n"
+     "\t\t\t\tresult.Message = lastErr.Error()\n"
+     "\t\t\t} else {\n"
+     "\t\t\t\tresult.Message = \"no latency result\"\n"
+     "\t\t\t}\n"
+     "\t\t}\n"
+     "\t}\n"),
     ("dae/run.go",
      '\t"fmt"\n\t"net/netip"',
      '\t"context"\n\t"fmt"'),
