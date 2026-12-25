@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# honk 的 control.sh 只检查 bpffs 是否挂载、不负责挂载；没挂就拒绝启动。
+# 开机尽早挂好 /sys/fs/bpf（重复挂载会叠加，先查 /proc/mounts）。
+START=10
+STOP=90
+
+start() {
+	mkdir -p /sys/fs/bpf
+	grep -qs ' /sys/fs/bpf bpf ' /proc/mounts || mount -t bpf bpf /sys/fs/bpf
+}
+
+stop() {
+	# 不卸载：其它工具可能共用 bpffs 里的 pin。
+	:
+}
