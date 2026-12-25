@@ -197,10 +197,111 @@ jobs:
           find dl -type f -size -1024c -delete
           make download -j8
 
+      # toolchain 缓存：GitHub Actions 不能从失败处续跑，靠缓存跳过
+      # tools/toolchain 整步（run #1 该步约 29 分钟）。
+      # 缓存清单（make 认账的关键是 stamp，不只是 staging 产物）：
+      # - staging_dir/host|hostpkg|toolchain-*：产物；tools stamp 在
+      #   staging_dir/host/stamp/.tools_compile*，toolchain stamp 在
+      #   staging_dir/toolchain-*/stamp/.toolchain_compile
+      #   （include/subdir.mk stampfile + tools/toolchain Makefile）。
+      # - build_dir/host|hostpkg|toolchain-*：各 host 包的 .built 与
+      #   stamp 目录，缺了会在 world 阶段被逐个重编。
+      # key 精确绑定源码 SHA + config/prepare/workflow/feeds hash，
+      # 不设 restore-keys：toolchain 与源码强绑定，宁可冷编也不要
+      # 旧 toolchain 配新源码的隐性错误。
+      # 前提：staging 内有绝对路径引用（.la/pkgconfig/gcc specs），
+      # runner 路径每轮固定为 /home/runner/work/<repo>/<repo> 才可复用；
+      # 换仓库名/自托管 runner 路径变化时断言步会回退正常编译。
+      - name: Restore toolchain cache
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-pt1570-${{ steps.resolve.outputs.source_sha }}-${{ hashFiles('ci/config/pt1570-r10.config', 'ci/scripts/prepare.sh', 'ci/.github/workflows/build-pt1570-r10.yml', 'openwrt/feeds.conf.default') }}
+
+      - name: Verify restored toolchain (fallback to rebuild if bad)
+        id: toolchain-verify
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.toolchain-cache.outputs.cache-hit }}
+        run: |
+          usable=false
+          if [ "$CACHE_HIT" = "true" ]; then
+            gcc_bin="$(ls openwrt/staging_dir/toolchain-*/bin/*-openwrt-linux-*-gcc 2>/dev/null | head -n1)"
+            tools_stamp="$(ls openwrt/staging_dir/host/stamp/.tools_compile* 2>/dev/null | head -n1)"
+            tc_stamp="$(ls openwrt/staging_dir/toolchain-*/stamp/.toolchain_compile 2>/dev/null | head -n1)"
+            go_bin="$(ls openwrt/staging_dir/hostpkg/lib/go-*/bin/go 2>/dev/null | head -n1)"
+            echo "gcc=$gcc_bin tools_stamp=$tools_stamp tc_stamp=$tc_stamp go=$go_bin"
+            if [ -n "$gcc_bin" ] && [ -x "$gcc_bin" ] && \
+               "$gcc_bin" --version >/dev/null 2>&1 && \
+               [ -n "$tools_stamp" ] && [ -n "$tc_stamp" ]; then
+              # 源码是刚 checkout 的，mtime 比恢复的 stamp 新，
+              # timestamp.pl 会判定 tools/toolchain 需重编；touch 全部
+              # stamp/.built 到当前时间（社区 cache 恢复的标准做法）。
+              find openwrt/staging_dir/host/stamp \
+                   openwrt/staging_dir/toolchain-*/stamp \
+                   -type f -exec touch {} + 2>/dev/null || true
+              for d in openwrt/build_dir/host openwrt/build_dir/hostpkg \
+                       openwrt/build_dir/toolchain-*; do
+                [ -d "$d" ] && find "$d" -name '.built*' -exec touch {} +
+              done
+              if [ -n "$go_bin" ] && [ -x "$go_bin" ]; then
+                "$go_bin" version || true
+              else
+                echo "::warning::go not in toolchain cache; golang/host will build in daed step"
+              fi
+              du -sh openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+                openwrt/staging_dir/toolchain-* openwrt/build_dir/host \
+                openwrt/build_dir/hostpkg openwrt/build_dir/toolchain-* \
+                2>/dev/null || true
+              usable=true
+            else
+              echo "::warning::toolchain cache incomplete; discarding and rebuilding"
+              rm -rf openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+                openwrt/staging_dir/toolchain-* openwrt/build_dir/host \
+                openwrt/build_dir/hostpkg openwrt/build_dir/toolchain-*
+            fi
+          fi
+          echo "usable=$usable" >> "$GITHUB_OUTPUT"
+          echo "toolchain cache usable: $usable"
+
       - name: Build host tools and toolchain
+        if: steps.toolchain-verify.outputs.usable != 'true'
         working-directory: openwrt
         shell: bash
-        run: make tools/compile toolchain/compile -j"$(nproc)"
+        run: |
+          set -euo pipefail
+          make tools/compile toolchain/compile -j"$(nproc)"
+          # 顺带把 Go host 工具链编好一起进缓存（daed 需要，bootstrap
+          # 编译要几分钟）；失败不致命，daed 步会按依赖正常编。
+          make package/golang/host/compile -j"$(nproc)" || \
+            echo "::warning::golang/host prebuild failed; will build in daed step"
+          du -sh staging_dir/host staging_dir/hostpkg staging_dir/toolchain-* \
+            build_dir/host build_dir/hostpkg build_dir/toolchain-* \
+            2>/dev/null || true
+
+      # tools/toolchain 成功后立即保存（本步隐含 success()，失败不保存
+      # 半成品）；已命中时跳过，避免同 key 重复 save 报错。
+      # 保存失败不杀构建（缓存只是加速），但会在日志里留 warning。
+      - name: Save toolchain cache
+        if: steps.toolchain-verify.outputs.usable != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-pt1570-${{ steps.resolve.outputs.source_sha }}-${{ hashFiles('ci/config/pt1570-r10.config', 'ci/scripts/prepare.sh', 'ci/.github/workflows/build-pt1570-r10.yml', 'openwrt/feeds.conf.default') }}
 
       # actions/cache 的 post 保存步在 job 失败时会被跳过，导致 ccache/dl
       # 每轮都冷启动（toolchain 每轮 1h+）。改 restore/save 分离 + always 保存。
