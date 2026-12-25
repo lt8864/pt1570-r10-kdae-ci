@@ -206,7 +206,8 @@ jobs:
       #   （include/subdir.mk stampfile + tools/toolchain Makefile）。
       # - build_dir/host|hostpkg|toolchain-*：各 host 包的 .built 与
       #   stamp 目录，缺了会在 world 阶段被逐个重编。
-      # key 精确绑定源码 SHA + config/prepare/workflow/feeds hash，
+      # key 精确绑定源码 SHA + config/feeds hash（prepare/workflow 的
+      # daed 补丁改动不影响 toolchain，不进 key，免得每轮修复都冷编），
       # 不设 restore-keys：toolchain 与源码强绑定，宁可冷编也不要
       # 旧 toolchain 配新源码的隐性错误。
       # 前提：staging 内有绝对路径引用（.la/pkgconfig/gcc specs），
@@ -223,7 +224,7 @@ jobs:
             openwrt/build_dir/host
             openwrt/build_dir/hostpkg
             openwrt/build_dir/toolchain-*
-          key: toolchain-pt1570-${{ steps.resolve.outputs.source_sha }}-${{ hashFiles('ci/config/pt1570-r10.config', 'ci/scripts/prepare.sh', 'ci/.github/workflows/build-pt1570-r10.yml', 'openwrt/feeds.conf.default') }}
+          key: toolchain-pt1570-${{ steps.resolve.outputs.source_sha }}-${{ hashFiles('ci/config/pt1570-r10.config', 'openwrt/feeds.conf.default') }}
 
       - name: Verify restored toolchain (fallback to rebuild if bad)
         id: toolchain-verify
@@ -301,7 +302,7 @@ jobs:
             openwrt/build_dir/host
             openwrt/build_dir/hostpkg
             openwrt/build_dir/toolchain-*
-          key: toolchain-pt1570-${{ steps.resolve.outputs.source_sha }}-${{ hashFiles('ci/config/pt1570-r10.config', 'ci/scripts/prepare.sh', 'ci/.github/workflows/build-pt1570-r10.yml', 'openwrt/feeds.conf.default') }}
+          key: toolchain-pt1570-${{ steps.resolve.outputs.source_sha }}-${{ hashFiles('ci/config/pt1570-r10.config', 'openwrt/feeds.conf.default') }}
 
       # actions/cache 的 post 保存步在 job 失败时会被跳过，导致 ccache/dl
       # 每轮都冷启动（toolchain 每轮 1h+）。改 restore/save 分离 + always 保存。
