@@ -54,5 +54,13 @@ luci-daed `QiuSimons/luci-app-daed@kix`、`disable_flow_offload=true`。
   （autorebuild 与 REVISION=unknown 两轮教训），REVISION 前置校验。
 - ccache 配 `CONFIG_DEVEL=y`、路径 `openwrt/.ccache`、always-save、
   restore 后重设 5G 上限。
+- toolchain 缓存：`staging_dir/host|hostpkg|toolchain-*` +
+  `build_dir/host|hostpkg|toolchain-*`（含 tools/toolchain stamp 与
+  各 host 包 `.built`，缺 stamp 会在 world 阶段重编），key 精确绑定
+  源码 SHA + config/prepare/workflow/feeds hash，无 restore-keys
+  近似匹配。命中且断言（gcc 可执行、stamp 齐全）通过则跳过
+  tools/toolchain 整步，断言失败自动丢弃缓存回退正常编译。
+  前提是 runner 路径固定（staging 内有绝对路径引用）；换仓库名或
+  自托管 runner 时缓存自动失效回退，不会编出坏固件。
 - 固件镜像先上传、再 verify，verify bug 不绑架已编出的固件；
   失败上传 logs + defconfig。
