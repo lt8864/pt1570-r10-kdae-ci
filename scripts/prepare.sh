@@ -146,6 +146,12 @@ t = t.replace(old_bpf_gen, new_bpf_gen)
 # install/build 与 dist 断言 && 串联、cp 后断言 index.html、
 # Prepare 最后一行断言 webrender/web 有 index.html(.gz)，
 # 让 WebUI 失败在 Prepare 当场 fail-fast 而不是 Compile。
+# run #3 根因：上游 daed 前端 pnpm-lock.yaml 与 package.json 的
+# catalog: specifier 不一致（@graphql-codegen/cli lockfile 记 7.1.3、
+# manifest 记 catalog:，而 catalog 里正是 7.1.3），--frozen-lockfile
+# （CI 默认也是 true）直接 ERR_PNPM_OUTDATED_LOCKFILE 拒绝安装。
+# 改 --no-frozen-lockfile 让 pnpm 在一次性 build_dir 里按 catalog
+# 重写 lockfile specifier 后安装同版本；dist 断言仍 && 串联兜底。
 old_npm = "\t\tnpm install -g pnpm ; \\"
 new_npm = ("\t\ttest -x $(DAED_BUILD_DIR)/.node_tmp/bin/node && "
            "npm install -g pnpm@10.24.0 && pnpm --version ; \\")
@@ -153,7 +159,7 @@ assert t.count(old_npm) == 1, f"npm pnpm line: {t.count(old_npm)} != 1"
 t = t.replace(old_npm, new_npm)
 old_pnpm = ("\t\t\tpnpm install ; \\\n"
             "\t\t\tpnpm build --filter daed ; \\")
-new_pnpm = ("\t\t\tHUSKY=0 pnpm install --frozen-lockfile && \\\n"
+new_pnpm = ("\t\t\tHUSKY=0 pnpm install --no-frozen-lockfile && \\\n"
             "\t\t\tpnpm build --filter daed && \\\n"
             "\t\t\ttest -f apps/web/dist/index.html ; \\")
 assert t.count(old_pnpm) == 1, f"pnpm install/build lines: {t.count(old_pnpm)} != 1"
@@ -182,6 +188,7 @@ grep -q 'GOFLAGS="-mod=mod" go mod tidy && go list -m all' "$DAED_MK"
 # WebUI 钉版+断言注入必须在（run #2: pnpm 最新版与 lockfile 不一致、
 # 失败被分号吞掉，webrender/web 为空拖到 Compile 才 embed 报错）
 grep -q 'npm install -g pnpm@10.24.0' "$DAED_MK"
+grep -q 'pnpm install --no-frozen-lockfile' "$DAED_MK"
 grep -q 'test -f $(PKG_BUILD_DIR)/webrender/web/index.html' "$DAED_MK"
 
 # --- 4. Kernel fragment: taurus config-6.18 没有 DEBUG_INFO/BTF ---
