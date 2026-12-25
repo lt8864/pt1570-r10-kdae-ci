@@ -234,11 +234,19 @@ jobs:
         run: |
           usable=false
           if [ "$CACHE_HIT" = "true" ]; then
-            gcc_bin="$(ls openwrt/staging_dir/toolchain-*/bin/*-openwrt-linux-*-gcc 2>/dev/null | head -n1)"
-            tools_stamp="$(ls openwrt/staging_dir/host/stamp/.tools_compile* 2>/dev/null | head -n1)"
-            tc_stamp="$(ls openwrt/staging_dir/toolchain-*/stamp/.toolchain_compile 2>/dev/null | head -n1)"
-            go_bin="$(ls openwrt/staging_dir/hostpkg/lib/go-*/bin/go 2>/dev/null | head -n1)"
+            # 注意：GH 默认 shell 是 bash -eo pipefail，ls 无匹配时
+            # 退出码 2 会经 pipefail 让赋值语句直接杀掉整步，
+            # 回退分支根本走不到（run #4 即死于此）。每条 ls 必须
+            # || true 兜底，缺文件只应让 usable=false 走回退重编。
+            gcc_bin="$(ls openwrt/staging_dir/toolchain-*/bin/*-openwrt-linux-*-gcc 2>/dev/null | head -n1 || true)"
+            tools_stamp="$(ls openwrt/staging_dir/host/stamp/.tools_compile* 2>/dev/null | head -n1 || true)"
+            tc_stamp="$(ls openwrt/staging_dir/toolchain-*/stamp/.toolchain_compile* 2>/dev/null | head -n1 || true)"
+            go_bin="$(ls openwrt/staging_dir/hostpkg/lib/go*/bin/go 2>/dev/null | head -n1 || true)"
             echo "gcc=$gcc_bin tools_stamp=$tools_stamp tc_stamp=$tc_stamp go=$go_bin"
+            ls openwrt/staging_dir/ 2>/dev/null || true
+            ls openwrt/staging_dir/host/stamp/ 2>/dev/null || true
+            ls openwrt/staging_dir/toolchain-*/stamp/ 2>/dev/null || true
+            ls openwrt/staging_dir/hostpkg/lib/ 2>/dev/null || true
             if [ -n "$gcc_bin" ] && [ -x "$gcc_bin" ] && \
                "$gcc_bin" --version >/dev/null 2>&1 && \
                [ -n "$tools_stamp" ] && [ -n "$tc_stamp" ]; then
