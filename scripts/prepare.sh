@@ -82,9 +82,10 @@ for name in daed luci-app-daed; do
   cp -a "$DAED_PKGS_DIR/$name" "package/dae/$name"
 done
 DAED_MK=package/dae/daed/Makefile
-python3 - "$DAED_MK" "$DAE_REPO" "$DAE_SHA" <<'PYEOF'
-import pathlib, sys
+python3 - "$DAED_MK" "$DAE_REPO" "$DAE_SHA" "$DAE_SRC" <<'PYEOF'
+import pathlib, re, sys
 mk, repo, sha = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+dae_src = pathlib.Path(sys.argv[4])
 t = mk.read_text()
 old_clone = "git clone https://github.com/daeuniverse/dae $(PKG_BUILD_DIR)/dae-core"
 new_clone = f"git clone https://github.com/{repo}.git $(PKG_BUILD_DIR)/dae-core"
@@ -103,9 +104,44 @@ old_ver = "CORE_VERSION:=core-5db27a0"
 new_ver = f"CORE_VERSION:=core-{sha[:7]}"
 assert old_ver in t, "CORE_VERSION line not found"
 t = t.replace(old_ver, new_ver)
+# run #5 根因：Go 的 replace 只在主模块生效，依赖（dae-core）go.mod
+# 里的 replace 被忽略。wing 自带旧 replace outbound=>olicesx/outbound
+# sticky-ip(2026-04)，而 kdae 要求新 olicesx/quic-go(2026-12，MVS 抬升)
+# 并已用新 outbound 的 protocol.ErrDomainResolution；旧 outbound 的
+# pacer.go 又引用新 quic-go 已删的 congestion.InitialPacketSizeIPv4，
+# Compile 直接 undefined。tidy 不会吸收 core 的 replace，必须把
+# kdae go.mod 的全部 replace（outbound/quic-go/utls fork 钉版）同步进
+# wing go.mod 再 tidy。下面从本次构建的 kdae 源码 go.mod 现读现生成
+# go mod edit 命令，不硬编码版本，kdae 更新钉版自动跟随。
+core_gomod = (dae_src / "go.mod").read_text()
+replace_edits = []
+in_block = False
+for line in core_gomod.splitlines():
+    s = line.strip()
+    if s.startswith("//"):
+        continue
+    if s == "replace (":
+        in_block = True
+        continue
+    if in_block and s == ")":
+        in_block = False
+        continue
+    if s.startswith("replace "):
+        s = s[len("replace "):].strip()
+    elif not in_block:
+        continue
+    m = re.match(r"(\S+)(?:\s+(\S+))?\s*=>\s*(\S+)(?:\s+(\S+))?$", s)
+    assert m, f"unparsable replace line in kdae go.mod: {line!r}"
+    old, old_ver, new, new_ver = m.groups()
+    assert new_ver and not new.startswith((".", "/")), \
+        f"kdae replace {old} => {new} is a local path; cannot sync into wing"
+    lhs = f"{old}@{old_ver}" if old_ver else old
+    replace_edits.append(f"-replace={lhs}={new}@{new_ver}")
+assert replace_edits, "no replace directives found in kdae go.mod"
+sync_replaces = "go mod edit " + " ".join(replace_edits)
+print(f"kdae replace sync into wing: {sync_replaces}")
 # run #1 根因：wing go.mod 是 go 1.26、kdae 是 go 1.27.4，换 core 后必须
-# tidy 抬升 wing 的 go 指令并重解依赖（kdae 的 outbound/quic-go fork
-# replace 只在 core 的 go.mod 里，wing 侧要靠 tidy 吸收）。但上游
+# tidy 抬升 wing 的 go 指令并重解依赖。但上游
 # Build/Prepare 的 `go get -u=patch ; go mod tidy ;` 是分号串联、无
 # set -e，且 PATH 里的 go 不是 staging 的 Go 1.27，tidy 失败被吞、
 # .prepared stamp 照常生成；Build/Compile 的 go generate 又在 readonly
@@ -124,6 +160,7 @@ t = t.replace(old_prep_tidy, new_prep_tidy)
 old_gen = "\t\tgo generate ./... ; \\\n\t\tcd dae-core ; \\"
 new_gen = ('\t\t(cd dae-core && GOFLAGS="-mod=mod" go mod tidy && '
            'go list -m all > /dev/null) && \\\n'
+           f'\t\t{sync_replaces} && \\\n'
            '\t\tGOFLAGS="-mod=mod" go mod tidy && go list -m all > /dev/null && \\\n'
            '\t\tgo generate ./... && \\\n'
            '\t\tcd dae-core ; \\')
@@ -185,6 +222,9 @@ grep -q "github.com/${DAE_REPO}.git" "$DAED_MK"
 grep -q "checkout ${DAE_SHA}" "$DAED_MK"
 # compile-time tidy 注入必须在（run #1: prepare tidy 失败被分号吞掉）
 grep -q 'GOFLAGS="-mod=mod" go mod tidy && go list -m all' "$DAED_MK"
+# kdae replace 同步注入必须在（run #5: 依赖的 replace 被 Go 忽略，
+# wing 旧 outbound + 新 quic-go 混搭 undefined）
+grep -q 'go mod edit -replace=github.com/daeuniverse/outbound=' "$DAED_MK"
 # WebUI 钉版+断言注入必须在（run #2: pnpm 最新版与 lockfile 不一致、
 # 失败被分号吞掉，webrender/web 为空拖到 Compile 才 embed 报错）
 grep -q 'npm install -g pnpm@10.24.0' "$DAED_MK"
