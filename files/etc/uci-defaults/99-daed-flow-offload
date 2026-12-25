@@ -1,0 +1,9 @@
+#!/bin/sh
+# 若源码默认打开 firewall flow_offloading + hw（NPU 硬件卸载）。
+# 硬件卸载的流可能绕过 CPU 上的 TC/eBPF，dae/daed 透明代理规则就可能不命中。
+# 本脚本序号 99，在 98 之后执行，首次开机把卸载关掉，优先保证 dae 正确性。
+# uci-defaults 只跑一次；之后想恢复 NPU 卸载，在 LuCI 防火墙设置里重新打开并实测 dae。
+uci -q set firewall.@defaults[0].flow_offloading='0'
+uci -q set firewall.@defaults[0].flow_offloading_hw='0'
+uci -q commit firewall
+exit 0
